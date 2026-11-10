@@ -87,6 +87,24 @@ def main():
     with patch('dns.resolver.Resolver.resolve_name',return_value=SimpleNamespace(addresses=lambda:['127.0.0.1'])):
         try:download('https://qq.com/a',threading.Event());raise AssertionError('private DNS accepted')
         except ValueError:pass
+    # A valid public QQ hostname outside the image CDN list is still
+    # disallowed for a signed download, including after a redirect.
+    from chatlocal.qq_image_refs import clean_url
+    with patch('chatlocal.mcp_chat_media.public_addresses',return_value=[
+        (socket.AF_INET,socket.SOCK_STREAM,6,'',('175.27.35.211',443))
+    ]) as resolve, patch('chatlocal.mcp_chat_media.socket.socket'), \
+         patch('chatlocal.mcp_chat_media.ssl.create_default_context'), \
+         patch('chatlocal.mcp_chat_media.http.client.HTTPConnection') as connection:
+        response=connection.return_value.getresponse.return_value
+        response.status=302
+        response.getheader.return_value='https://qq.com/unapproved-image'
+        try:
+            download('https://gchat.qpic.cn/fixture',threading.Event(),
+                allowed_target=lambda target:target.scheme=='https' and clean_url(target.geturl()) is not None)
+            raise AssertionError('download followed an unapproved redirect')
+        except ValueError as exc:
+            assert '跳转目标不在允许范围内' in str(exc)
+        assert resolve.call_count==1 and resolve.call_args.args==('gchat.qpic.cn',443)
     for address in ('175.27.35.211','127.0.0.1'):
         response=dns_response('multimedia.nt.qq.com.cn',address)
         with patch('dns.resolver.Resolver.resolve_name',return_value=SimpleNamespace(addresses=lambda:['198.18.0.97'])),patch('dns.query.tls',return_value=response):

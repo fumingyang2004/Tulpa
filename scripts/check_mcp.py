@@ -1,5 +1,6 @@
 """Real MCP HTTP client + isolated source fixtures; never sends QQ messages."""
 import asyncio
+import base64
 import io
 import json
 import logging
@@ -68,7 +69,7 @@ async def protocol(url, first, second, ui, service, store, folder):
         assert len(other['messages'])==1 and other['messages'][0]['platform']=='wechat'
         assert not (await call(b,'search_messages', {'query':'课程设计'}))['messages']
         sql = await call(a, 'query_communication_db', {'sql':'SELECT count(*) FROM agent_messages'})
-        assert sql['rows']==[[520]], sql
+        assert sql.get('rows')==[[520]], sql
         assert (await call(a, 'query_communication_db', {'sql':"ATTACH DATABASE '.env' AS bad"})).get('error')
         assert (await call(a, 'workspace_draft', {})).get('error')
         assert (await call(a, 'read_conversation', {'platform':'qq','conversation_id':'course','limit':1000})).get('error')
@@ -167,16 +168,75 @@ async def optional_tools(url, service, store, folder):
     frames[0].save(pixels,format='GIF',save_all=True,append_images=frames[1:],duration=100)
     with patch.object(media,'DATA',folder):
         cached=media.cache_image(pixels.getvalue())
-        with store.connect() as db:db.execute('UPDATE messages SET media_json=? WHERE id=?',(json.dumps([cached]),mids[0]))
+        with store.connect() as db:
+            db.execute('UPDATE messages SET media_json=? WHERE id=?',(json.dumps([cached]),mids[0]))
+            db.execute('UPDATE messages SET media_json=? WHERE id=?',(json.dumps([media.unavailable()]),mids[1]))
+            from chatlocal.image_index import ENGINE
+            cursor=db.execute("INSERT INTO image_ocr(message_id,image_index,digest,engine,status,text,confidence) VALUES(?,?,?,?,?,?,?)",
+                (mids[0],0,cached['sha256'],ENGINE,'ready','MCP_OCR_ONLY_731',.95))
+            db.execute('INSERT INTO image_ocr_fts(rowid,terms) VALUES(?,?)',(cursor.lastrowid,'MCP_OCR_ONLY_731'))
         with patch.object(service.tools,'onebot',return_value=QQ()):
             async with client(url,token) as c:
                 names={s.name for s in (await c.list_tools()).tools}
                 assert {'read_image','prepare_file','transcribe_voice','get_group_knowledge','read_qq_group'}<=names
                 assert 'qq_group_admin' not in names
                 result=await c.call_tool('read_image',dict(message_id=mids[0]))
-                assert len([b for b in result.content if b.type=='image'])==3, result
+                image_blocks=[b for b in result.content if b.type=='image']
+                assert len(image_blocks)==3, result
                 assert result.structuredContent['total_frames']==5
+                assert result.structuredContent['frame_indices']==[0,2,4]
+                for block, expected in zip(image_blocks, ('red','blue','purple')):
+                    assert block.mimeType=='image/jpeg'
+                    with Image.open(io.BytesIO(base64.b64decode(block.data, validate=True))) as decoded:
+                        assert decoded.format=='JPEG' and decoded.size==(16,16)
+                        actual=decoded.convert('RGB').getpixel((8,8))
+                        target=Image.new('RGB',(1,1),expected).getpixel((0,0))
+                        assert max(abs(a-b) for a,b in zip(actual,target))<8, (actual,target)
+                missing=await c.call_tool('read_image',dict(message_id=mids[1]))
+                assert missing.isError and missing.structuredContent['error_code']=='media_unavailable', missing
+                assert not any(b.type=='image' for b in missing.content)
+                # A delayed QQ file must become readable on demand, even when
+                # the persisted retry queue is backing off for an hour.
+                from chatlocal import image_recheck,sync
+                import hashlib
+                png=io.BytesIO();Image.new('RGB',(20,12),'red').save(png,format='PNG')
+                digest=hashlib.md5(png.getvalue()).hexdigest()
+                descriptor=dict(media.unavailable(reason_code='source_missing',md5=digest,filename=digest+'.png'),source_index=7)
+                source=folder/'qq-account/nt_db';source.mkdir(parents=True)
+                recheck_data=folder/'recheck-data';recheck_data.mkdir()
+                (recheck_data/'qq-snapshot-info.json').write_text(json.dumps(dict(account='111',source=str(source))))
+                with store.connect() as db:
+                    db.execute('UPDATE messages SET media_json=? WHERE id=?',(json.dumps([descriptor]),mids[1]))
+                (recheck_data/'.tmp').mkdir()
+                with patch.object(image_recheck,'DATA',recheck_data),patch.object(sync,'ROOT',recheck_data):
+                    before=await c.call_tool('read_image',dict(message_id=mids[1],index=7))
+                    assert before.isError and before.structuredContent.get('reason_code')=='source_missing',before
+                    target=source.parent/'nt_data/Pic/2026-10/Ori'/ (digest+'.png')
+                    target.parent.mkdir(parents=True);target.write_bytes(png.getvalue())
+                    after=await c.call_tool('read_image',dict(message_id=mids[1],index=7))
+                    assert not after.isError and any(b.type=='image' for b in after.content),after
+                    with store.connect() as db:
+                        saved=json.loads(db.execute('SELECT media_json FROM messages WHERE id=?',(mids[1],)).fetchone()[0])
+                    assert saved[0]['status']=='available' and saved[0]['source_index']==7
+                    with store.connect() as db:
+                        db.execute("INSERT OR REPLACE INTO client_settings VALUES('image_remote',?)",
+                            (json.dumps(dict(enabled=False,on_demand=True)),))
+                        db.execute('UPDATE messages SET media_json=? WHERE id=?',(json.dumps([descriptor]),mids[1]))
+                    files_before=set((folder/'media').rglob('*'))
+                    once=await c.call_tool('read_image',dict(message_id=mids[1],index=7))
+                    assert not once.isError and len([b for b in once.content if b.type=='image'])==1,once
+                    assert store.message(mids[1])['media'][0]['status']=='unavailable'
+                    assert files_before==set((folder/'media').rglob('*')) and target.is_file()
+                    mismatch=await c.call_tool('read_image',dict(message_id=mids[1],index=7,conversation_id='wrong'))
+                    assert mismatch.isError and not any(b.type=='image' for b in mismatch.content)
                 assert (await c.call_tool('read_image',dict(message_id=521))).isError
+                ocr=(await c.call_tool('search_messages',dict(query='MCP_OCR_ONLY_731',search_source='image_ocr'))).structuredContent
+                assert ocr['hit_ids']==[mids[0]],ocr
+                assert next(m for m in ocr['messages'] if m['id']==mids[0])['image_text'][0]['index']==0
+                assert not (await c.call_tool('search_messages',dict(query='MCP_OCR_ONLY_731',search_source='text'))).structuredContent['messages']
+                no_media=service.access.create(dict(base,name='OCR denied',media=False))['token']
+                async with client(url,no_media) as denied:
+                    assert not (await denied.call_tool('search_messages',dict(query='MCP_OCR_ONLY_731'))).structuredContent['messages']
                 knowledge=(await c.call_tool('get_group_knowledge',dict(group_id=cid))).structuredContent
                 assert 'entries' in knowledge, knowledge
                 assert len(knowledge['entries'])==1 and '课程设计报告' in knowledge['entries'][0]['content'],knowledge

@@ -22,7 +22,8 @@ def main():
         # The original parent might have died before prctl took effect.
         if os.getppid() != args.parent:
             return 125
-    if args.memory:
+    # Darwin rejects RLIMIT_AS. SQL applies a SQLite heap cap inside the worker.
+    if args.memory and sys.platform != "darwin":
         import resource
         resource.setrlimit(resource.RLIMIT_AS, (args.memory, args.memory))
     os.execvpe(command[0], command, os.environ)

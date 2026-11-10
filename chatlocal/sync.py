@@ -12,23 +12,45 @@ from .sync_state import now
 
 
 @contextmanager
-def _file_lock(name):
-    from .platform_lock import file_lock
-    lock = file_lock(ROOT/'.tmp'/name)
-    try:
-        lock.__enter__()
-    except OSError:
-        raise ValueError('正在读取或导入数据，请稍后重试。') from None
-    try:
-        yield
-    finally:
-        lock.__exit__(None, None, None)
+def _file_lock(name, *, wait=0, cancel=None):
+    path=ROOT/'.tmp'/name
+    with path.open('a+b') as handle:
+        if os.fstat(handle.fileno()).st_size == 0:
+            handle.write(b'0')
+            handle.flush()
+        deadline = time.monotonic() + wait
+        while True:
+            handle.seek(0)
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError('正在读取或导入数据，请稍后重试。') from None
+                interval = min(.05, remaining)
+                if cancel is None:
+                    time.sleep(interval)
+                elif cancel.wait(interval):
+                    raise ValueError('正在读取或导入数据，请稍后重试。') from None
+        try:yield
+        finally:
+            if os.name == 'nt':
+                handle.seek(0);msvcrt.locking(handle.fileno(),msvcrt.LK_UNLCK,1)
+            else:
+                fcntl.flock(handle.fileno(),fcntl.LOCK_UN)
+
 
 
 @contextmanager
-def message_commit_lock():
+def message_commit_lock(*, wait=0, cancel=None):
     """Serialize media/archive mutation, message commits, and user deletion."""
-    with _file_lock('message-commit.lock'):yield
+    with _file_lock('message-commit.lock', wait=wait, cancel=cancel):yield
 
 
 @contextmanager
@@ -48,6 +70,7 @@ def status(store):
 
 def sync_messages(store, platforms=None, *, load_stickers=False, progress=None, runner=None, cancelled=None):
     from .import_scope import get_scope
+    from .read_preferences import wechat_images_enabled
     scope=get_scope(store)
     platforms=[p for p,v in scope.items() if v['enabled']] if platforms is None else platforms
     if not isinstance(platforms,list) or not platforms or any(p not in ('qq','wechat') for p in platforms):raise ValueError('无效平台')
@@ -84,6 +107,8 @@ def sync_messages(store, platforms=None, *, load_stickers=False, progress=None, 
                     command=[sys.executable,str(ROOT/'scripts'/f'export_{platform}.py'),'--refresh',
                         '--incremental-request',str(request),'--output',str(output),'--account',account]
                     if not load_stickers:command.append('--no-stickers')
+                    read_images=platform!='wechat' or wechat_images_enabled(store)
+                    if not read_images:command.append('--no-images')
                     batch_result={}
                     if runner is None:
                         from .import_pipeline import run_batches
@@ -92,9 +117,9 @@ def sync_messages(store, platforms=None, *, load_stickers=False, progress=None, 
                             timing['attempts']=attempt+1
                             try:
                                 batch_result=run_batches(store,platform,
-                                    ['--incremental-request',str(request),'--account',account]+([] if load_stickers else ['--no-stickers']),output,
+                                    ['--incremental-request',str(request),'--account',account]+([] if load_stickers else ['--no-stickers'])+([] if read_images else ['--no-images']),output,
                                     progress=progress,cancelled=cancelled,automatic=True,
-                                    key=dict(checkpoint=checkpoint,account=account,conversations=scope[platform]['conversations'],load_stickers=load_stickers),
+                                    key=dict(checkpoint=checkpoint,account=account,conversations=scope[platform]['conversations'],load_stickers=load_stickers,read_images=read_images),
                                     env={'CHATLOCAL_SYNC_METRICS':str(folder/'metrics.json')})
                                 break
                             except ValueError as exc:

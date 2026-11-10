@@ -67,6 +67,8 @@ def execute_projection(payload):
     plan=Plan(**payload['plan']);where,args=scope_sql(plan)
     started=time.monotonic();db=sqlite3.connect(':memory:');src=None
     try:
+        if sys.platform == 'darwin':
+            db.execute('PRAGMA hard_heap_limit=268435456')
         db.execute('PRAGMA temp_store=MEMORY')
         src=sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.5)
         src.execute('PRAGMA query_only=ON');src.execute('BEGIN')

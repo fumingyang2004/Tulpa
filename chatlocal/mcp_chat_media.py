@@ -156,12 +156,15 @@ def public_addresses(host, port, *, deadline=None):
 
 
 @timing.stage('image.download')
-def download(url, cancel, *, max_bytes=MAX_BYTES, trusted_file=False):
+def download(url, cancel, *, max_bytes=MAX_BYTES, trusted_file=False, allowed_target=None):
     """DNS pinned per hop, no proxy, no local networks even after redirects."""
+    if type(max_bytes) is not int or not 1<=max_bytes<=20*1024*1024:raise ValueError('invalid_download_limit')
     deadline = time.monotonic()+25
     try:
         for _ in range(5):
             parts = remote_target(url,trusted_file=trusted_file)
+            if allowed_target and not allowed_target(parts):
+                raise ValueError('图片下载地址或跳转目标不在允许范围内。')
             port = parts.port or (443 if parts.scheme == 'https' else 80)
             records = public_addresses(parts.hostname, port, deadline=deadline)
             if cancel.is_set() or time.monotonic() >= deadline:
